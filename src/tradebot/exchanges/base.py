@@ -22,8 +22,10 @@ class Product(ABC):
         self.exchange_name, self.product_id, self.minimum_size = exchange_name, product_id, decimal(minimum_size)
         self.prices: asyncio.Queue[PriceEvent] = asyncio.Queue(maxsize=256)
         self.orders: asyncio.Queue[Order] = asyncio.Queue(maxsize=256)
+        self.last_price: PriceEvent | None = None
 
     def publish_price(self, event: PriceEvent) -> None:
+        self.last_price = event
         if self.prices.full():
             self.prices.get_nowait()
         self.prices.put_nowait(event)
@@ -57,6 +59,14 @@ class Exchange(ABC):
 
     async def close(self) -> None:
         return None
+
+    async def portfolio(self) -> dict[str, Decimal]:
+        """Return available+held quantities by currency when supported.
+
+        An empty mapping means the adapter does not expose an authoritative
+        balance endpoint. Consumers must not treat it as a zero balance.
+        """
+        return {}
 
 
 class JsonHttp:

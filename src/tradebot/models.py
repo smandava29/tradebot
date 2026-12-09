@@ -48,7 +48,11 @@ class Point:
 
     def active(self, ticker: Decimal) -> bool:
         ticker = decimal(ticker)
-        return self.price <= ticker < self.cancel if self.side == "BUY" else self.cancel < ticker <= self.price
+        # A sell limit is executable at its limit price *or any higher market
+        # price*.  Keeping an upper bound at ``self.price`` strands sells when
+        # a ticker jumps through the limit price, and also makes an existing
+        # sell look ineligible just when it should remain live.
+        return self.price <= ticker < self.cancel if self.side == "BUY" else ticker > self.cancel
 
     @property
     def value(self) -> Decimal:

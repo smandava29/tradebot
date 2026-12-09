@@ -1,8 +1,9 @@
 """Exchange adapters; concrete adapters are lazily imported with their optional dependencies."""
 
+from .alpaca import AlpacaCredentials, AlpacaPriceFeed
 from .base import Exchange, Product
 
-__all__ = ["Exchange", "Product", "CoinbaseExchange", "CoinExExchange", "ETradeExchange"]
+__all__ = ["Exchange", "Product", "AlpacaCredentials", "AlpacaPriceFeed", "CoinbaseExchange", "CoinExExchange", "ETradeExchange"]
 
 
 def __getattr__(name: str):

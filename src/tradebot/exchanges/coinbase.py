@@ -14,6 +14,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 from ..models import Order, PriceEvent, decimal, utcnow
+from .alpaca import AlpacaPriceFeed
 from .base import Exchange, ExchangeError, JsonHttp, Product
 
 
@@ -48,13 +49,17 @@ class CoinbaseAuth:
 
 
 class CoinbaseProduct(Product):
-    def __init__(self, exchange: "CoinbaseExchange", product_id: str, minimum_size: Decimal, quote_increment: Decimal) -> None:
+    def __init__(self, exchange: "CoinbaseExchange", product_id: str, minimum_size: Decimal, quote_increment: Decimal,
+                 alpaca_prices: AlpacaPriceFeed | None = None) -> None:
         super().__init__("coinbase", product_id, minimum_size)
         self.exchange, self.quote_increment = exchange, decimal(quote_increment)
         self._task: asyncio.Task[None] | None = None
+        self._alpaca_prices, self._alpaca_task = alpaca_prices, None
 
     async def start(self) -> None:
         self._task = asyncio.create_task(self._listen(), name=f"coinbase:{self.product_id}")
+        if self._alpaca_prices:
+            self._alpaca_task = await self._alpaca_prices.start(self.product_id, "crypto", self.publish_price)
 
     def _round_price(self, price: Decimal) -> Decimal:
         return decimal(price) - (decimal(price) % self.quote_increment)
@@ -122,16 +127,18 @@ class CoinbaseProduct(Product):
                 await asyncio.sleep(2)
 
     async def close(self) -> None:
-        if self._task:
-            self._task.cancel()
-            await asyncio.gather(self._task, return_exceptions=True)
+        tasks = [task for task in (self._task, self._alpaca_task) if task]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class CoinbaseExchange(Exchange):
     name = "coinbase"
 
-    def __init__(self, credentials: CoinbaseCredentials) -> None:
+    def __init__(self, credentials: CoinbaseCredentials, *, alpaca_prices: AlpacaPriceFeed | None = None) -> None:
         self.auth, self.http, self.products = CoinbaseAuth(credentials), JsonHttp("https://api.coinbase.com"), {}
+        self.alpaca_prices = alpaca_prices
 
     async def request(self, method: str, path: str, *, body: dict[str, Any] | None = None) -> dict[str, Any]:
         token = self.auth.jwt(uri=f"{method.upper()} api.coinbase.com{path}")
@@ -141,10 +148,22 @@ class CoinbaseExchange(Exchange):
         if product_id in self.products:
             return self.products[product_id]
         raw = (await self.request("GET", f"/api/v3/brokerage/products/{product_id}"))["product"]
-        product = CoinbaseProduct(self, product_id, decimal(raw["base_min_size"]), decimal(raw["quote_increment"]))
+        product = CoinbaseProduct(self, product_id, decimal(raw["base_min_size"]), decimal(raw["quote_increment"]), self.alpaca_prices)
         self.products[product_id] = product
         await product.start()
         return product
+
+    async def portfolio(self) -> dict[str, Decimal]:
+        """Return the account quantities currently reported by Coinbase."""
+        raw = await self.request("GET", "/api/v3/brokerage/accounts")
+        balances: dict[str, Decimal] = {}
+        for account in raw.get("accounts", []):
+            currency = account.get("currency")
+            available = decimal((account.get("available_balance") or {}).get("value", 0))
+            held = decimal((account.get("hold") or {}).get("value", 0))
+            if currency:
+                balances[str(currency)] = available + held
+        return balances
 
     async def close(self) -> None:
         await asyncio.gather(*(product.close() for product in self.products.values()), return_exceptions=True)

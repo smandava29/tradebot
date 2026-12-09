@@ -2,6 +2,7 @@ import asyncio
 import unittest
 from datetime import timedelta
 from decimal import Decimal
+from unittest.mock import patch
 
 from tradebot.compounder import CompoundingAuthorizer
 from tradebot.exchanges.base import Product
@@ -74,12 +75,65 @@ class StrategyEdgeTests(unittest.TestCase):
             await product.prices.put(PriceEvent(92))
             await wait_until(lambda: bool(product.created))
             order = product.created[0]
+            # Cancellation timing is based on wall-clock order age, not the
+            # timestamp attached to a ticker event.
+            order.created_at = utcnow() - timedelta(seconds=61)
             await product.prices.put(PriceEvent(96, order.created_at + timedelta(seconds=61)))
             await wait_until(lambda: bool(product.cancelled))
             self.assertEqual(product.cancelled, [order.server_id])
             self.assertTrue(order.done)
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        asyncio.run(run())
+
+    def test_cancel_waits_for_terminal_exchange_state(self) -> None:
+        class DelayedCancelProduct(FakeProduct):
+            def __init__(self) -> None:
+                super().__init__()
+                self.cancel_checks = 0
+
+            async def cancel(self, server_id):
+                self.cancelled.append(server_id)
+
+            async def get_order(self, server_id):
+                current = await super().get_order(server_id)
+                if server_id in self.cancelled:
+                    self.cancel_checks += 1
+                    if self.cancel_checks == 1:
+                        return Order(current.server_id, current.client_id, current.side,
+                                     created_at=current.created_at, status="OPEN")
+                    current.done, current.status, current.done_reason = True, "CANCELED", "CANCELED"
+                return current
+
+        async def run() -> None:
+            product = DelayedCancelProduct()
+            order = Order("delayed", "client", "BUY", status="OPEN")
+            product.created.append(order)
+            limiter = Limiter("00000000-0000-0000-0000-000000000020", "fake", "BTC-USD", Point(1, 90, 95))
+            original_sleep = asyncio.sleep
+
+            async def yield_once(_: float) -> None:
+                await original_sleep(0)
+
+            with patch("tradebot.strategy.asyncio.sleep", yield_once):
+                await limiter._cancel(product, order)
+            self.assertEqual(product.cancel_checks, 2)
+            self.assertTrue(order.done)
+
+        asyncio.run(run())
+
+    def test_cancelled_event_wait_leaves_no_orphan_queue_read(self) -> None:
+        async def run() -> None:
+            product = FakeProduct()
+            limiter = Limiter("00000000-0000-0000-0000-000000000021", "fake", "BTC-USD", Point(1, 90, 95))
+            task = asyncio.create_task(limiter._next_event(product))
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await product.prices.put(PriceEvent(92))
+            self.assertEqual(product.prices.qsize(), 1)
+
         asyncio.run(run())
 
     def test_recovery_uses_saved_filled_order_without_new_order(self) -> None:

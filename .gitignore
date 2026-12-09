@@ -1,12 +1,42 @@
-# Local credentials and configuration
-secrets.json
+# Local credentials and configuration.  Only sanitized example manifests may
+# be committed; never add a real API credential, OAuth token, or private key.
+secrets*.json
+credentials*.json
+*credentials*.json
+!.env.example
+!secrets.example.json
+!credentials.example.json
 .env
 .env.*
-!.env.example
+*.pem
+*.key
+*.p8
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.ovpn
+.netrc
+id_rsa
+id_dsa
+id_ecdsa
+id_ed25519
+*.token
+*.tokens
+*.oauth
+.aws/
+.ssh/
+keys/
+private/
 
 # Runtime state
 *.sqlite3
 *.sqlite3-*
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.wallet
 
 # Python environments and generated files
 .venv/
@@ -38,3 +68,6 @@ dist/
 .DS_Store
 .idea/
 .vscode/
+
+# Local planning notes
+TASKS.md

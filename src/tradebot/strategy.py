@@ -8,7 +8,7 @@ from uuid import UUID, uuid5
 
 from .compounder import CompoundingAuthorizer
 from .exchanges.base import Product
-from .models import Order, Pair, Point, PriceEvent, ZERO, decimal, json_value, order_from_json, pair_from_json, point_from_json
+from .models import Order, Pair, Point, PriceEvent, ZERO, decimal, json_value, order_from_json, pair_from_json, point_from_json, utcnow
 
 Save = Callable[[], Awaitable[None]]
 
@@ -56,14 +56,20 @@ class Limiter:
     async def _next_event(self, product: Product) -> tuple[str, Order | PriceEvent] | None:
         price = asyncio.create_task(product.prices.get())
         order = asyncio.create_task(product.orders.get())
-        done, pending = await asyncio.wait((price, order), timeout=60, return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
-        if not done:
-            return None
-        task = done.pop()
-        return ("price", task.result()) if task is price else ("order", task.result())
+        try:
+            done, _ = await asyncio.wait((price, order), timeout=60, return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                return None
+            task = done.pop()
+            return ("price", task.result()) if task is price else ("order", task.result())
+        finally:
+            # A pause/cancel may interrupt asyncio.wait itself.  Always cancel
+            # both outstanding queue reads so they cannot consume a future
+            # exchange event after this limiter has stopped.
+            for task in (price, order):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(price, order, return_exceptions=True)
 
     async def _create(self, product: Product, save: Save) -> Order:
         client = self._next_client_id()
@@ -78,8 +84,23 @@ class Limiter:
 
     async def _cancel(self, product: Product, order: Order) -> None:
         await product.cancel(order.server_id)
-        # A GET closes the gap when the exchange's event stream is delayed.
-        order.merge(await product.get_order(order.server_id))
+        # Cancellation is asynchronous on several exchanges.  Do not clear
+        # ``active`` and permit another create until a GET has confirmed a
+        # terminal state; otherwise a delayed cancellation can produce two
+        # live orders for the same limiter.
+        while True:
+            try:
+                update = await product.get_order(order.server_id)
+            except KeyError:
+                # Some exchanges discard a zero-fill cancelled order.  This
+                # has the same safe interpretation as a confirmed cancel.
+                order.done, order.status, order.done_reason = True, "CANCELED", "NOTFOUND/CANCELED"
+                order.finished_at = utcnow()
+                return
+            order.merge(update)
+            if order.done:
+                return
+            await asyncio.sleep(1)
 
     async def run(self, product: Product, save: Save) -> None:
         if (product.exchange_name, product.product_id) != (self.exchange, self.product):
@@ -112,7 +133,10 @@ class Limiter:
                 ticker = data.price
                 if active and not active.done and not self.point.active(ticker):
                     # Same one-minute cancellation guard as tradebot-main.
-                    if (data.at - active.created_at).total_seconds() >= 60:
+                    # The exchange event timestamp must not control this:
+                    # delayed, replayed, or future-dated tickers must not
+                    # shorten or extend a live order's cancellation window.
+                    if (utcnow() - active.created_at).total_seconds() >= 60:
                         await self._cancel(product, active)
                         active = None
                         await save()

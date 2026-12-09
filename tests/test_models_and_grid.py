@@ -1,8 +1,9 @@
 import unittest
 from decimal import Decimal
 
+from tradebot.analytics import asset_class, summarize
 from tradebot.app import grid_pairs
-from tradebot.models import Order, Pair, Point
+from tradebot.models import JobRecord, JobStatus, Order, Pair, Point
 
 
 class ModelAndGridTests(unittest.TestCase):
@@ -15,6 +16,7 @@ class ModelAndGridTests(unittest.TestCase):
         self.assertEqual(sell.side, "SELL")
         self.assertTrue(sell.active(Decimal("95.001")))
         self.assertTrue(sell.active(Decimal("100")))
+        self.assertTrue(sell.active(Decimal("150")))
         self.assertFalse(sell.active(Decimal("95")))
 
     def test_invalid_points_and_pairs_are_rejected(self) -> None:
@@ -47,4 +49,22 @@ class ModelAndGridTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             grid_pairs(begin=Decimal("100"), end=Decimal("100"), interval=Decimal("1"),
                        size=Decimal("1"), profit_margin=Decimal("1"), cancel_offset=Decimal("1"))
+
+    def test_dashboard_fifo_tax_estimate_and_crypto_classification(self) -> None:
+        payload = {
+            "exchange": "coinbase", "product": "BTC-USD", "pair": {},
+            "buys": [{"exchange": "coinbase", "product": "BTC-USD", "orders": [{
+                "server_id": "buy", "side": "BUY", "done": True, "filled_size": "1", "filled_price": "100",
+                "fee": "1", "created_at": "2026-01-01T00:00:00+00:00", "finished_at": "2026-01-01T00:00:00+00:00",
+            }]}],
+            "sells": [{"exchange": "coinbase", "product": "BTC-USD", "orders": [{
+                "server_id": "sell", "side": "SELL", "done": True, "filled_size": "1", "filled_price": "110",
+                "fee": "1", "created_at": "2026-01-02T00:00:00+00:00", "finished_at": "2026-01-02T00:00:00+00:00",
+            }]}],
+        }
+        record = JobRecord("job", "Looper", JobStatus.COMPLETED, False, payload)
+        result = summarize([record], tax_rate=Decimal("20"))
+        self.assertEqual(asset_class("BTCUSDT"), "crypto")
+        self.assertEqual(result["financial_health"]["net_realized"], "8")
+        self.assertEqual(result["financial_health"]["estimated_tax_liability"], "1.6")
 

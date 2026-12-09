@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 from ..models import Order, PriceEvent, decimal, utcnow
+from .alpaca import AlpacaPriceFeed
 from .base import Exchange, ExchangeError, JsonHttp, Product
 
 
@@ -33,8 +34,9 @@ class ETradeExchange(Exchange):
 
     name = "etrade"
 
-    def __init__(self, credentials: ETradeCredentials, poll_seconds: float = 2) -> None:
+    def __init__(self, credentials: ETradeCredentials, poll_seconds: float = 2, *, alpaca_prices: AlpacaPriceFeed | None = None) -> None:
         self.credentials, self.poll_seconds, self.products = credentials, poll_seconds, {}
+        self.alpaca_prices = alpaca_prices
         host = "https://apisb.etrade.com" if credentials.sandbox else "https://api.etrade.com"
         self.http = JsonHttp(host)
 
@@ -58,7 +60,7 @@ class ETradeExchange(Exchange):
 
     async def open_product(self, product_id: str) -> "ETradeProduct":
         if product_id not in self.products:
-            product = ETradeProduct(self, product_id)
+            product = ETradeProduct(self, product_id, self.alpaca_prices)
             self.products[product_id] = product
             await product.start()
         return self.products[product_id]
@@ -70,12 +72,15 @@ class ETradeExchange(Exchange):
 class ETradeProduct(Product):
     """US equity/ETF limit-order product. E*TRADE does not expose the crypto spot contract."""
 
-    def __init__(self, exchange: ETradeExchange, symbol: str) -> None:
+    def __init__(self, exchange: ETradeExchange, symbol: str, alpaca_prices: AlpacaPriceFeed | None = None) -> None:
         super().__init__("etrade", symbol, Decimal("1"))
         self.exchange, self._task, self._order_tasks, self._server_clients = exchange, None, {}, {}
+        self._alpaca_prices, self._alpaca_task = alpaca_prices, None
 
     async def start(self) -> None:
         self._task = asyncio.create_task(self._poll_prices(), name=f"etrade:{self.product_id}")
+        if self._alpaca_prices:
+            self._alpaca_task = await self._alpaca_prices.start(self.product_id, "stock", self.publish_price)
 
     def _order_details(self, side: str, size: Decimal, price: Decimal) -> list[dict[str, Any]]:
         action = "BUY" if side == "BUY" else "SELL"
@@ -148,7 +153,7 @@ class ETradeProduct(Product):
                 await asyncio.sleep(self.exchange.poll_seconds)
 
     async def close(self) -> None:
-        tasks = [task for task in [self._task, *self._order_tasks.values()] if task]
+        tasks = [task for task in [self._task, self._alpaca_task, *self._order_tasks.values()] if task]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
